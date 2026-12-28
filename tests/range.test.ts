@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { headPages, parsePageRange } from "../src/range.ts";
+import { pageRange, parsePageRange } from "../src/range.ts";
 
 test("parses single pages, ranges, open ranges and lists", () => {
 	assert.deepEqual(parsePageRange("3", 10), { ok: true, pages: [3] });
@@ -25,7 +25,7 @@ test("rejects malformed expressions", () => {
 	}
 });
 
-test("headPages takes at most the document length", () => {
-	assert.deepEqual(headPages(3, 10), [1, 2, 3]);
-	assert.deepEqual(headPages(10, 2), [1, 2]);
+test("pageRange lists inclusive page numbers", () => {
+	assert.deepEqual(pageRange(1, 3), [1, 2, 3]);
+	assert.deepEqual(pageRange(4, 3), []);
 });

@@ -64,8 +64,7 @@ test("registers read_pdf with an optional title argument", () => {
 	assert.deepEqual(tool.parameters.properties.title, {
 		type: "string",
 		description: "Optional short label for the call (client metadata, not used by the tool).",
-	});
-	assert.deepEqual(tool.parameters.required, ["path"]);
+	});	assert.deepEqual(tool.parameters.required, ["path"]);
 });
 
 test("returns text for text pages and an image for the image-only page", async () => {
@@ -108,7 +107,7 @@ test("a pages argument limits both text and rendered images", async () => {
 		cwd: dir,
 	});
 	assert.equal(secondOnly.content.filter((b: any) => b.type === "image").length, 1);
-	assert.match(secondOnly.content[0].text, /reading page 2\./);
+	assert.match(secondOnly.content[0].text, /showing page 2\./);
 });
 
 test("models without image input get a note instead of images", async () => {
@@ -138,4 +137,40 @@ test("reports bad page ranges and missing files as errors", async () => {
 	const missing = await tool.execute("t6", { path: "nope.pdf" }, undefined, undefined, { ...VISION_CTX, cwd: dir });
 	assert.equal(missing.isError, true);
 	assert.match(missing.content[0].text, /not found/);
+});
+
+async function makeImageOnlyPdf(dir: string, pages: number): Promise<string> {
+	const doc = await PDFDocument.create();
+	const canvas = createCanvas(64, 64);
+	const g = canvas.getContext("2d");
+	g.fillStyle = "#2266aa";
+	g.fillRect(0, 0, 64, 64);
+	const embedded = await doc.embedPng(canvas.toBuffer("image/png"));
+	for (let i = 0; i < pages; i++) {
+		const page = doc.addPage([595, 842]);
+		page.drawImage(embedded, { x: 0, y: 0, width: 595, height: 842 });
+	}
+	const file = join(dir, `scans-${pages}.pdf`);
+	writeFileSync(file, await doc.save());
+	return file;
+}
+
+test("stops at the image budget and names the exact pages value that continues it", async () => {
+	const tool = loadTool();
+	const dir = mkdtempSync(join(tmpdir(), "pi-pdf-reader-"));
+	const file = await makeImageOnlyPdf(dir, 10);
+
+	const first = await tool.execute("t7", { path: file }, undefined, undefined, { ...VISION_CTX, cwd: dir });
+	const firstImages = first.content.filter((block) => block.type === "image");
+	assert.equal(firstImages.length, 8);
+	assert.match(first.content[0].text, /Showing pages 1-8 of 10 \(8-image limit\)\. Call read_pdf again with pages="9-10" to continue\./);
+	assert.equal(first.details.pagesShown, 8);
+
+	const second = await tool.execute("t8", { path: file, pages: "9-10" }, undefined, undefined, { ...VISION_CTX, cwd: dir });
+	assert.equal(second.content.filter((block) => block.type === "image").length, 2);
+	assert.doesNotMatch(second.content[0].text, /to continue/);
+
+	const middle = await tool.execute("t9", { path: file, pages: "5-10" }, undefined, undefined, { ...VISION_CTX, cwd: dir });
+	assert.equal(middle.content.filter((block) => block.type === "image").length, 6);
+	assert.doesNotMatch(middle.content[0].text, /to continue/);
 });

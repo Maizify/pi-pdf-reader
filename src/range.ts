@@ -77,10 +77,9 @@ export function parsePageRange(spec: string, totalPages: number): PageRange {
 	return { ok: true, pages: ordered };
 }
 
-/** First `count` pages of a document, in ascending order. */
-export function headPages(totalPages: number, count: number): number[] {
-	const end = Math.min(totalPages, count);
+/** All numbers from `from` through `to` inclusive; empty when `from > to`. */
+export function pageRange(from: number, to: number): number[] {
 	const pages: number[] = [];
-	for (let page = 1; page <= end; page++) pages.push(page);
+	for (let page = from; page <= to; page++) pages.push(page);
 	return pages;
 }

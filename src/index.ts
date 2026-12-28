@@ -5,6 +5,10 @@
  * image-only pages) are rendered to PNG and attached as image content, so a
  * vision-capable model can look at them. The built-in `read` tool is untouched.
  *
+ * Output is bounded like the built-in `read`: a call returns whole pages until
+ * either the text budget or the rendered-image budget is reached, and a
+ * truncated result names the exact `pages` value that continues it.
+ *
  * Session-scoped env knobs:
  * - `PI_PDF_READER_MAX_IMAGES` — rendered images per call (default 8)
  * - `PI_PDF_READER_MAX_EDGE`   — longest side of a rendered page in px (default 1600)
@@ -16,20 +20,19 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { extractText, getDocumentProxy, inspectPages } from "unpdf";
 import { pageNeedsImage } from "./classify.ts";
-import { parsePageRange, headPages } from "./range.ts";
+import { parsePageRange, pageRange } from "./range.ts";
 import { renderPagePng, type OpenPdf } from "./render.ts";
 
-/** Pages shown when the caller gives no `pages` argument. */
-const DEFAULT_FIRST_PAGES = 15;
 const DEFAULT_IMAGE_LIMIT = 8;
 const MAX_FILE_BYTES = 200 * 1024 * 1024;
-const MAX_OUTPUT_CHARS = 48_000;
+/** Text budget per call, close to built-in read's 50KB. */
+const MAX_TEXT_CHARS = 48_000;
 
 const schema = Type.Object({
 	path: Type.String({ description: "PDF file path, absolute or relative to the session directory" }),
 	pages: Type.Optional(
 		Type.String({
-			description: 'Pages to read: "4", "1-8", "9-", "-3", or comma-separated like "2,5-7". Default: first 15 pages.',
+			description: 'Pages to read: "4", "1-8", "9-", "-3", or comma-separated like "2,5-7". Default: every page, until the output bounds are reached.',
 		}),
 	),
 	title: Type.Optional(Type.String({ description: "Optional short label for the call (client metadata, not used by the tool)." })),
@@ -64,10 +67,17 @@ function isPasswordError(error: unknown): boolean {
 	return error instanceof Error && (error.name === "PasswordException" || /password/i.test(error.message));
 }
 
+function modelSeesImages(ctx: { model?: { input?: readonly string[] } } | undefined): boolean {
+	const input = ctx?.model?.input;
+	if (!input) return true;
+	return input.includes("image");
+}
+
 function formatPages(pages: number[]): string {
+	if (pages.length === 0) return "(none)";
 	const parts: string[] = [];
-	let start = pages[0];
-	let prev = pages[0];
+	let start = pages[0]!;
+	let prev = pages[0]!;
 	for (let i = 1; i <= pages.length; i++) {
 		const cur = pages[i];
 		if (cur === prev + 1) {
@@ -75,22 +85,11 @@ function formatPages(pages: number[]): string {
 			continue;
 		}
 		parts.push(start === prev ? `${start}` : `${start}-${prev}`);
+		if (cur === undefined) break;
 		start = cur;
 		prev = cur;
 	}
 	return parts.join(", ");
-}
-
-function modelSeesImages(ctx: { model?: { input?: readonly string[] } } | undefined): boolean {
-	const input = ctx?.model?.input;
-	if (!input) return true;
-	return input.includes("image");
-}
-
-function capText(text: string, pages: number[]): string {
-	if (text.length <= MAX_OUTPUT_CHARS) return text;
-	const lastPage = pages[pages.length - 1] ?? 1;
-	return `${text.slice(0, MAX_OUTPUT_CHARS)}\n\n[Output cut at ${MAX_OUTPUT_CHARS} characters. Request fewer pages, e.g. pages="1-${Math.max(1, Math.floor(pages.length / 2))}", or a later range starting at ${lastPage}.]`;
 }
 
 export default function pdfReader(pi: ExtensionAPI): void {
@@ -98,7 +97,9 @@ export default function pdfReader(pi: ExtensionAPI): void {
 		name: "read_pdf",
 		label: "read_pdf",
 		description:
-			"Read a PDF file page by page. Returns each requested page's text layer; pages that carry no usable text layer (scans, image-only pages) are rendered to PNG images and attached for vision models. Use `pages` to pick pages; the default is the first 15 pages.",
+			`Read a PDF file page by page. Returns each page's text layer; pages that carry no usable text layer (scans, image-only pages) are rendered to PNG images and attached for vision models. ` +
+			`Output is bounded: at most ${DEFAULT_IMAGE_LIMIT} rendered image pages (\`PI_PDF_READER_MAX_IMAGES\`) and ${MAX_TEXT_CHARS} characters of text per call. ` +
+			`Use \`pages\` to pick pages (e.g. "1-8", "9-", "2,5-7"); default is every page. When a result stops early it names the exact pages value that continues it.`,
 		parameters: schema,
 		async execute(_toolCallId, rawParams, signal, _onUpdate, ctx) {
 			const params = rawParams as ReadPdfArgs;
@@ -134,74 +135,90 @@ export default function pdfReader(pi: ExtensionAPI): void {
 
 			const inspection = await inspectPages(pdf);
 			const totalPages = inspection.totalPages;
+			const imageBudget = envNumber("PI_PDF_READER_MAX_IMAGES", DEFAULT_IMAGE_LIMIT, 1, 64);
+			const edge = envNumber("PI_PDF_READER_MAX_EDGE", 1600, 400, 4000);
+			const vision = modelSeesImages(ctx as { model?: { input?: readonly string[] } } | undefined);
 
-			let pages: number[];
+			let requested: number[];
 			if (params.pages !== undefined && params.pages.trim() !== "") {
 				const parsed = parsePageRange(params.pages, totalPages);
 				if (!parsed.ok) return textOnly(`${parsed.reason} (document has ${totalPages} pages)`, { ...emptyDetails, totalPages }, true);
-				pages = parsed.pages;
+				requested = parsed.pages;
 			} else {
-				pages = headPages(totalPages, DEFAULT_FIRST_PAGES);
+				requested = pageRange(1, totalPages);
 			}
 
-			const extracted = await extractText(pdf, { pages, mergePages: false });
-			const pageTexts = extracted.text;
+			const lines: string[] = [];
+			const images: Array<{ type: "image"; data: string; mimeType: string }> = [];
+			const shown: number[] = [];
+			let textChars = 0;
+			let imagePages = 0;
+			let stopCause: "images" | "text" | undefined;
 
-			const imagePages: number[] = [];
-			for (const page of pages) {
-				if (pageNeedsImage(inspection.pages[page - 1])) imagePages.push(page);
-			}
+			for (const page of requested) {
+				if (signal?.aborted) throw new Error("read_pdf aborted");
 
-			const imageLimit = envNumber("PI_PDF_READER_MAX_IMAGES", DEFAULT_IMAGE_LIMIT, 1, 64);
-			const maxEdge = envNumber("PI_PDF_READER_MAX_EDGE", 1600, 400, 4000);
-			const vision = modelSeesImages(ctx as { model?: { input?: readonly string[] } } | undefined);
-			const renderNow = vision ? imagePages.slice(0, imageLimit) : [];
-			const deferred = imagePages.length - renderNow.length;
+				const wantsImage = pageNeedsImage(inspection.pages[page - 1]!);
+				const pageText = ((await extractText(pdf, { pages: [page], mergePages: false })).text[0] ?? "").trim();
 
-			const lines: string[] = [
-				`PDF ${path.basename(filePath)}: ${totalPages} page${totalPages === 1 ? "" : "s"}; reading page${pages.length === 1 ? "" : "s"} ${formatPages(pages)}.`,
-				"",
-			];
-			pages.forEach((page, index) => {
+				// Stop at a page boundary when the next page would exceed a budget (same shape as read's line window).
+				if (shown.length > 0) {
+					if (wantsImage && vision && images.length >= imageBudget) {
+						stopCause = "images";
+						break;
+					}
+					if (textChars + pageText.length > MAX_TEXT_CHARS) {
+						stopCause = "text";
+						break;
+					}
+				}
+
+				shown.push(page);
 				lines.push(`### Page ${page}`);
-				const body = (pageTexts[index] ?? "").trim();
-				const wantsPicture = imagePages.includes(page);
-				if (body !== "") lines.push(body);
-				if (wantsPicture) {
-					if (renderNow.includes(page)) {
-						lines.push("(image-only page — rendered below)");
-					} else if (!vision) {
+				if (pageText !== "") {
+					const room = MAX_TEXT_CHARS - textChars;
+					if (pageText.length > room) {
+						lines.push(pageText.slice(0, room));
+						textChars = MAX_TEXT_CHARS;
+						lines.push(`[Page ${page} text cut at ${MAX_TEXT_CHARS} characters. For the rest of this page use bash, e.g. \`pdftotext -f ${page} -l ${page} -layout <file> -\`.]`);
+					} else {
+						lines.push(pageText);
+						textChars += pageText.length;
+					}
+				}
+				if (wantsImage) {
+					imagePages++;
+					if (!vision) {
 						lines.push("(image-only page — current model has no image input; run OCR first, e.g. `ocrmypdf in.pdf out.pdf`, then read out.pdf)");
 					} else {
-						lines.push("(image-only page — not rendered in this call; request a narrower page range)");
+						lines.push("(image-only page — rendered below)");
+						const png = await renderPagePng(pdf, page, edge);
+						images.push({ type: "image", data: png.toString("base64"), mimeType: "image/png" });
 					}
-				} else if (body === "") {
+				} else if (pageText === "") {
 					lines.push("(no text layer on this page)");
 				}
 				lines.push("");
-			});
-			if (vision && deferred > 0) {
-				lines.push(
-					`[Rendered ${renderNow.length} of ${imagePages.length} image-only pages (limit ${imageLimit}). Ask again for the remaining pages with a narrower pages range.]`,
-				);
-				lines.push("");
 			}
 
-			const images: Array<{ type: "image"; data: string; mimeType: string }> = [];
-			for (const page of renderNow) {
-				if (signal?.aborted) throw new Error("read_pdf aborted");
-				const png = await renderPagePng(pdf, page, maxEdge);
-				images.push({ type: "image", data: png.toString("base64"), mimeType: "image/png" });
+			const remaining = requested.slice(shown.length);
+			const heading = `PDF ${path.basename(filePath)}: ${totalPages} page${totalPages === 1 ? "" : "s"}; showing page${shown.length === 1 ? "" : "s"} ${formatPages(shown)}.`;
+			const body = [heading, "", ...lines];
+			if (remaining.length > 0) {
+				const cause = stopCause === "images" ? ` (${imageBudget}-image limit)` : stopCause === "text" ? ` (${MAX_TEXT_CHARS}-character limit)` : "";
+				const scope = requested.length === totalPages && requested[0] === 1 ? `${totalPages}` : `${formatPages(requested)} requested`;
+				body.push(`[Showing pages ${formatPages(shown)} of ${scope}${cause}. Call read_pdf again with pages="${formatPages(remaining)}" to continue.]`);
+				body.push("");
 			}
 
 			const details: ReadPdfDetails = {
 				totalPages,
-				pagesShown: pages.length,
-				imagePages: imagePages.length,
+				pagesShown: shown.length,
+				imagePages,
 				imagesRendered: images.length,
 			};
 			return {
-				content: [{ type: "text", text: capText(lines.join("\n"), pages) }, ...images],
+				content: [{ type: "text", text: body.join("\n") }, ...images],
 				details,
 			};
 		},
