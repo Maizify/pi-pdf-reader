@@ -1,7 +1,7 @@
 {
 	"name": "pi-pdf-reader",
-	"version": "0.1.0",
-	"description": "Pi extension: read PDF files with a dedicated read_pdf tool — per-page text, plus rendered page images for pages that carry no usable text layer.",
+	"version": "0.2.0",
+	"description": "Pi extension: read PDF files with a dedicated read_pdf tool — rendered page images by default, with text-layer and auto modes.",
 	"keywords": ["pi-package", "pi", "pi-extension", "pdf", "pdf-reader"],
 	"license": "MIT",
 	"repository": {
